@@ -1,0 +1,4 @@
+# Situs statis: tidak perlu proses build.
+[build]
+  publish = "."
+  command = ""
