@@ -1282,8 +1282,8 @@ async function onCreateRoom() {
   await withBusy($('btn-create'), async () => {
     let code = genCode();
     const meta = { hostId: App.me.id, status: 'lobby', createdAt: Date.now() };
-    if (App.backend.mode === 'p2p') {
-      // P2P: kode bentrok langsung ditolak server sinyal → coba kode lain
+    if (App.backend.mode === 'relay') {
+      // Server perantara: createRoom menolak kode yang masih dipakai → coba kode lain
       for (let i = 0; ; i++) {
         try { await App.backend.createRoom(code, meta); break; } catch (err) { if (i >= 4) throw err; code = genCode(); }
       }
@@ -1741,11 +1741,11 @@ async function init() {
   updateMuteBtn();
 
   App.backend = await createBackend();
-  window.addEventListener('kdmp-p2p-status', (e) => {
+  window.addEventListener('kdmp-net-status', (e) => {
     const { type, text } = e.detail;
     toast(text, type === 'ok' ? '' : 'err');
     if (type === 'ok') setModeBadge('online', 'Online');
-    else setModeBadge('warn', 'Putus', 'Koneksi ke host terputus. Game mencoba menyambung ulang otomatis.');
+    else setModeBadge('warn', 'Putus', 'Koneksi internet terputus. Game mencoba menyambung ulang otomatis.');
   });
   $('mode-badge').addEventListener('click', () => toast($('mode-badge').dataset.info || 'Memuat…'));
   if (App.backend.mode === 'online') {
@@ -1756,9 +1756,9 @@ async function init() {
       $('online-hint').textContent = 'Dikonfigurasi lewat file firebase-config.js.';
       $('btn-open-setup-2').classList.add('hidden');
     }
-  } else if (App.backend.mode === 'p2p') {
-    setModeBadge('online', 'Online', 'Mode Online: main bareng antar-HP. HP pembuat room harus tetap membuka game.');
-    $('p2p-notice').classList.remove('hidden');
+  } else if (App.backend.mode === 'relay') {
+    setModeBadge('online', 'Online', 'Mode Online: main bareng antar-HP dari kota mana pun.');
+    $('relay-notice').classList.remove('hidden');
   } else {
     setModeBadge('local', 'Lokal', 'Mode Lokal: hanya bisa main di HP ini (lawan Bot).');
     $('local-notice').classList.remove('hidden');
