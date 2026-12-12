@@ -85,6 +85,7 @@ const App = {
   animating: false,
   dpos: {},        // posisi pion yang ditampilkan
   botTimer: null,
+  turnTimer: null, // { key, at, warned } — batas waktu langkah pemain manusia
   modalTile: null,
   chatSeen: new Set(),
   winShownFor: null,
@@ -385,6 +386,7 @@ function nextTurn(s) {
   s.doubles = 0;
   s.extraRoll = false;
   s.pending = null;
+  s.afk = null;
   s.turnCount += 1;
   const np = s.p[curId(s)];
   log(s, `➡️ Giliran ${np.name}${np.inAudit ? ' (sedang diaudit)' : ''}.`);
@@ -720,10 +722,24 @@ function adminId() {
 }
 const amAdmin = () => adminId() === App.me.id;
 
+/** Bot sungguhan (ditambahkan di lobby), bukan pemain manusia. */
+function isRealBot(id) {
+  const lp = App.players[id];
+  return lp ? !!lp.isBot : !!App.state?.p?.[id]?.isBot;
+}
+function isOnlinePid(id) {
+  const lp = App.players[id];
+  return !!lp && lp.online !== false;
+}
+/** Dimainkan otomatis oleh Bot: bot sungguhan, atau manusia yang sedang offline. */
+function isAutoCtl(id) {
+  return isRealBot(id) || !isOnlinePid(id);
+}
+
 function isMyTurn() {
   const s = App.state;
   return !!s && !!App.shown && App.shown.v === s.v && !App.animating
-    && s.phase !== 'ended' && curId(s) === App.me.id && !s.p[App.me.id]?.isBot;
+    && s.phase !== 'ended' && curId(s) === App.me.id && !isAutoCtl(App.me.id);
 }
 
 /* =====================================================================
@@ -734,17 +750,20 @@ function scheduleBot() {
   const s = App.state;
   if (!s || s.phase === 'ended' || !App.code) return;
   const pid = curId(s);
-  if (!s.p[pid]?.isBot || !amAdmin()) return;
+  if (!s.p[pid] || !isAutoCtl(pid) || !amAdmin()) return;
   const v = s.v;
+  // Pemain manusia yang offline diberi jeda agar putus-sambung singkat tidak langsung diambil alih Bot
+  const delay = isRealBot(pid) ? 650 + Math.random() * 500 : 2500;
   App.botTimer = setTimeout(() => {
     if (!App.state || App.state.v !== v) return;
     if (App.animating) { scheduleBot(); return; }
+    if (curId(App.state) !== pid || !isAutoCtl(pid)) return; // pemain sudah online lagi
     botAct();
-  }, (650 + Math.random() * 500) / SPEED);
+  }, delay / SPEED);
 }
 
 function botSay(pid, kind, chance = 0.35) {
-  if (Math.random() > chance) return;
+  if (!isRealBot(pid) || Math.random() > chance) return; // jangan bicara atas nama manusia
   const p = App.state.p[pid];
   App.backend.sendChat(App.code, {
     pid, name: p.name, color: p.color, text: rand(BOT_LINES[kind]), ts: Date.now(),
@@ -755,7 +774,7 @@ function botAct() {
   const s = App.state;
   const pid = curId(s);
   const p = s.p[pid];
-  if (!p.isBot || s.phase === 'ended') return;
+  if (!isAutoCtl(pid) || s.phase === 'ended') return;
 
   if (s.phase === 'roll') {
     if (p.inAudit) {
@@ -795,6 +814,92 @@ function botAct() {
     return act(doEndTurn);
   }
   return false;
+}
+
+
+/* =====================================================================
+ * BATAS WAKTU LANGKAH (15 detik) UNTUK PEMAIN MANUSIA
+ *  - Hitung mundur dimulai setelah animasi selesai di perangkat masing-masing.
+ *  - 5 detik terakhir: notifikasi ke pemain.
+ *  - Waktu habis: otomatis lanjut TANPA membeli (lempar dadu / lewati / akhiri giliran).
+ *    Dijalankan oleh perangkat pemain itu sendiri; bila HP-nya macet/di latar,
+ *    pengendali (host) mengambil alih setelah tambahan TURN_GRACE.
+ *  - Setelah sekali kehabisan waktu, langkah berikutnya di giliran itu hanya
+ *    diberi AFK_LIMIT agar permainan tidak tertahan lama.
+ * ===================================================================== */
+const TURN_LIMIT = 15000;
+const AFK_LIMIT = 3000;
+const TURN_GRACE = 4000;
+
+function turnKey(s) { return `${s.started}:${s.v}`; }
+
+function timerApplies(s) {
+  if (!s || s.phase === 'ended' || !App.code || App.meta?.status !== 'playing') return false;
+  const pid = curId(s);
+  return !!s.p[pid] && !s.p[pid].bankrupt && !isAutoCtl(pid);
+}
+
+function tickTurnTimer() {
+  const s = App.state;
+  const el = $('turn-timer');
+  const ready = s && App.shown && App.shown.v === s.v && !App.animating;
+  if (!s || !timerApplies(s)) { App.turnTimer = null; el?.classList.add('hidden'); return; }
+  if (!ready) return; // hitung mundur dimulai setelah animasi selesai
+  const key = turnKey(s);
+  const limit = (s.afk && s.afk === curId(s) ? AFK_LIMIT : TURN_LIMIT) / SPEED;
+  if (!App.turnTimer || App.turnTimer.key !== key) App.turnTimer = { key, at: Date.now() + limit, limit, warned: false, fired: false };
+  const t = App.turnTimer;
+  const left = t.at - Date.now();
+  const mine = curId(s) === App.me.id;
+
+  if (el) {
+    const sec = Math.max(0, Math.ceil(left / 1000));
+    const pct = Math.max(0, Math.min(100, (left / t.limit) * 100));
+    el.classList.remove('hidden');
+    el.classList.toggle('urgent', left <= 5000 / SPEED);
+    el.innerHTML = `<div class="tt-row"><span>⏱️ ${mine ? 'Sisa waktu Anda' : `Waktu ${esc(s.p[curId(s)].name)}`}</span><b>${sec} dtk</b></div>`
+      + `<div class="tt-bar"><i style="width:${pct}%"></i></div>`;
+  }
+
+  if (mine && !t.warned && left <= 5000 / SPEED && t.limit > 5000 / SPEED) {
+    t.warned = true;
+    sfx.alarm();
+    const what = s.phase === 'buy' ? 'otomatis dilewati TANPA membeli' : (s.phase === 'action' ? 'giliran otomatis diakhiri' : 'dadu otomatis dilempar');
+    toast(`⏰ 5 detik lagi! Jika diabaikan, ${what}.`, 'err');
+    if (navigator.vibrate) try { navigator.vibrate(200); } catch { /* abaikan */ }
+  }
+
+  if (t.fired) return;
+  if ((mine && left <= 0) || (!mine && amAdmin() && left <= -TURN_GRACE / SPEED)) {
+    t.fired = true;
+    autoTimeoutAct(key);
+  }
+}
+
+function autoTimeoutAct(key) {
+  const cur = App.state;
+  if (!cur || turnKey(cur) !== key) return;
+  const pid = curId(cur);
+  const ok = act((s) => {
+    const p = s.p[pid];
+    if (curId(s) !== pid || s.phase === 'ended') return false;
+    const first = s.afk !== pid;
+    s.afk = pid;
+    if (s.phase === 'buy') {
+      log(s, `⏰ Waktu ${p.name} habis — otomatis lanjut tanpa membeli.`);
+      return doSkip(s);
+    }
+    if (s.phase === 'action') {
+      if (first) log(s, `⏰ Waktu ${p.name} habis — giliran otomatis diakhiri.`);
+      return doEndTurn(s);
+    }
+    if (s.phase === 'roll') {
+      if (first) log(s, `⏰ Waktu ${p.name} habis — dadu otomatis dilempar.`);
+      return doRoll(s);
+    }
+    return false;
+  });
+  if (ok && pid === App.me.id) toast('⏰ Waktu habis! Permainan dilanjutkan otomatis (tanpa membeli).', 'err');
 }
 
 /* =====================================================================
@@ -1022,28 +1127,22 @@ function renderCenter(s) {
 
 function renderPlayers(s) {
   const cid = curId(s);
-  const admin = amAdmin();
   $('players-list').innerHTML = s.order.map((id) => {
     const p = s.p[id];
     const lp = App.players[id];
-    const offline = !p.isBot && (!lp || lp.online === false);
+    const realBot = isRealBot(id);
+    const offline = !realBot && !isOnlinePid(id);
     const badges = [
       id === App.me.id ? '<span class="badge badge-me">Anda</span>' : '',
-      p.isBot ? '<span class="badge badge-bot">BOT</span>' : '',
+      realBot ? '<span class="badge badge-bot">BOT</span>' : '',
       id === adminId() ? '<span class="badge badge-host">👑 Host</span>' : '',
       p.inAudit ? `<span class="badge badge-audit">🔍 Audit ${p.auditTries}/${MAX_AUDIT_TRIES}</span>` : '',
       p.bankrupt ? '<span class="badge badge-out">Bangkrut</span>' : '',
-      offline && !p.bankrupt ? '<span class="badge badge-off">Offline</span>' : '',
+      offline && !p.bankrupt ? '<span class="badge badge-off">Offline · 🤖 dimainkan Bot</span>' : '',
       p.freeCards ? `<span class="badge badge-host">🎫×${p.freeCards}</span>` : '',
     ].join(' ');
     const count = ownedIdx(s, id).length;
-    let extra = '';
-    if (admin && offline && !p.bankrupt && s.phase !== 'ended') {
-      extra = `<button class="pbtn" data-act="tobot" data-pid="${esc(id)}">🤖 Kendalikan dgn Bot</button>`;
-    }
-    if (id === App.me.id && p.isBot && lp && !lp.isBot && s.phase !== 'ended') {
-      extra = '<button class="pbtn" data-act="retake">🙋 Ambil Kendali Kembali</button>';
-    }
+    const extra = '';
     return `<div class="pcard ${id === cid && s.phase !== 'ended' ? 'active' : ''} ${p.bankrupt ? 'bankrupt' : ''}" style="--c:${safeColor(p.color)}">
       <div class="ptoken">${p.token}</div>
       <div class="min-w-0 flex-1">
@@ -1065,7 +1164,7 @@ function renderControls() {
   if (!s || !box) return;
   const pid = curId(s);
   const cp = s.p[pid];
-  const mine = pid === App.me.id && !cp.isBot;
+  const mine = pid === App.me.id && !isAutoCtl(pid);
   const ready = isMyTurn();
   panel.classList.toggle('my-turn', mine && s.phase !== 'ended');
 
@@ -1077,8 +1176,11 @@ function renderControls() {
 
   const me = s.p[App.me.id];
   if (!mine) {
-    status.innerHTML = `⏳ Menunggu <span style="color:${safeColor(cp.color)}">${esc(cp.name)}</span>${cp.isBot ? ' (Bot)' : ''}…`
-      + `<small>${me && !me.bankrupt ? 'Klik petak untuk melihat detail aset.' : 'Anda sedang menonton.'}</small>`;
+    const who = isRealBot(pid) ? ' (Bot)' : (!isOnlinePid(pid) ? ' (offline — dimainkan Bot)' : '');
+    let sub = me && !me.bankrupt ? 'Klik petak untuk melihat detail aset.' : 'Anda sedang menonton.';
+    if (pid === App.me.id) sub = 'Koneksi Anda sempat terputus — Bot bermain sementara. Kendali kembali otomatis saat tersambung.';
+    status.innerHTML = `⏳ Menunggu <span style="color:${safeColor(cp.color)}">${esc(cp.name)}</span>${who}…`
+      + `<small>${sub}</small>`;
     box.innerHTML = '';
     return;
   }
@@ -1307,7 +1409,18 @@ async function onJoinRoom() {
     if (!meta || meta.status === 'closed') { toast(App.backend.notFoundHint?.() || 'Room tidak ditemukan', 'err'); return; }
     const players = await App.backend.getPlayers(code);
     if (players[App.me.id]) { await enterRoom(code); return; }
-    if (meta.status !== 'lobby') { toast('Permainan di room ini sudah dimulai', 'err'); return; }
+    if (meta.status !== 'lobby') {
+      // Kembali ke permainan yang sedang berjalan (mis. HP/tab sempat tertutup): ambil slot dengan nama yang sama
+      const key = name.trim().toLowerCase();
+      const slot = Object.entries(players).find(([, p]) => !p.isBot && (p.name || '').trim().toLowerCase() === key);
+      if (!slot) { toast('Permainan sudah dimulai. Untuk kembali, pakai nama yang sama seperti sebelumnya.', 'err'); return; }
+      if (slot[1].online !== false && !confirm(`"${slot[1].name}" masih tercatat online. Lanjutkan sebagai pemain ini?`)) return;
+      App.me.id = slot[0];
+      sessionStorage.setItem('kdmp_pid', slot[0]);
+      toast(`Selamat datang kembali, ${slot[1].name}! Kendali pion dikembalikan ke Anda.`, 'ok');
+      await enterRoom(code);
+      return;
+    }
     if (Object.keys(players).length >= MAX_PLAYERS) { toast('Room penuh (maks. 4 pengurus)', 'err'); return; }
     await App.backend.putPlayer(code, App.me.id, { name, isBot: false, online: true, joinedAt: Date.now() });
     sfx.coin();
@@ -1450,7 +1563,7 @@ async function leaveRoom() {
   if (!App.code) return;
   const code = App.code;
   const inLobby = App.meta?.status === 'lobby';
-  if (!inLobby && !confirm('Keluar dari permainan? Host dapat mengalihkan giliran Anda ke Bot.')) return;
+  if (!inLobby && !confirm('Keluar dari permainan? Selama Anda keluar, Bot memainkan giliran Anda. Masuk lagi dengan kode room & nama yang sama untuk melanjutkan.')) return;
   try {
     if (inLobby) {
       const others = sortedPlayers().filter(([id, p]) => id !== App.me.id && !p.isBot);
@@ -1543,7 +1656,7 @@ function toast(msg, type = '') {
 function humanAct(fn) {
   if (!isMyTurn()) { sfx.error(); toast('Belum giliran Anda atau animasi masih berjalan'); return; }
   sfx.click();
-  if (!act(fn)) sfx.error();
+  if (!act((s) => { const r = fn(s); if (r !== false && s.afk === App.me.id) s.afk = null; return r; })) sfx.error();
 }
 
 const ACTIONS = {
@@ -1562,20 +1675,6 @@ const ACTIONS = {
   kick: (d) => {
     if (!amAdmin() || App.meta?.status !== 'lobby') return;
     App.backend.removePlayer(App.code, d.pid).catch((e) => toast(e.message, 'err'));
-  },
-  tobot: (d) => {
-    if (!amAdmin() || !App.state?.p[d.pid]) return;
-    act((s) => {
-      s.p[d.pid].isBot = true;
-      log(s, `🤖 ${s.p[d.pid].name} offline — giliran dikendalikan Bot.`);
-    });
-  },
-  retake: () => {
-    if (!App.state?.p[App.me.id]) return;
-    act((s) => {
-      s.p[App.me.id].isBot = false;
-      log(s, `🙋 ${s.p[App.me.id].name} kembali mengendalikan pionnya.`);
-    });
   },
 };
 
@@ -1740,6 +1839,7 @@ function setModeBadge(kind, label, info) {
 async function init() {
   buildBoard();
   bindEvents();
+  setInterval(tickTurnTimer, 250);
   updateMuteBtn();
 
   App.backend = await createBackend();

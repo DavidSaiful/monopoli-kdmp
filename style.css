@@ -269,6 +269,14 @@
 /* ---------- Panel samping ---------- */
 .turn-status { font-weight: 800; color: #0f172a; font-size: 15px; }
 .turn-status small { display: block; font-weight: 600; color: #64748b; font-size: 12.5px; margin-top: 2px; }
+.turn-timer { margin-top: 8px; font-size: 12.5px; font-weight: 700; color: #334155; }
+.turn-timer .tt-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+.turn-timer .tt-bar { height: 6px; border-radius: 99px; background: #e2e8f0; overflow: hidden; }
+.turn-timer .tt-bar i { display: block; height: 100%; background: #16a34a; border-radius: 99px; transition: width .25s linear; }
+.turn-timer.urgent { color: #b91c1c; }
+.turn-timer.urgent .tt-bar i { background: #dc2626; }
+.turn-timer.urgent b { animation: ttPulse .5s ease-in-out infinite alternate; }
+@keyframes ttPulse { from { opacity: 1; } to { opacity: .4; } }
 .action-panel { border: 2px solid #fecaca; }
 .action-panel.my-turn { border-color: var(--hijau); box-shadow: 0 0 0 4px rgba(34,197,94,.15), 0 6px 20px -12px rgba(21,128,61,.5); }
 .buy-box { width: 100%; border-radius: 12px; padding: 10px 12px; background: #f8fafc; border: 1.5px solid #e2e8f0; font-size: 13px; }
