@@ -1,32 +1,32 @@
 /* =====================================================================
  * relay-backend.js — MODE ONLINE TANPA SETUP (server perantara MQTT publik)
- * Data room disimpan sebagai "retained message" di broker MQTT publik
- * gratis, jadi room tetap ada walau HP host pindah ke WhatsApp, layar
- * terkunci, atau beda kota/operator. Pemain cukup memasukkan kode room.
- * Struktur topik (mirip Firebase):
- *   kdmp-mdmp/v1/{KODE}/meta        -> JSON meta (retained)
- *   kdmp-mdmp/v1/{KODE}/p/{pid}     -> JSON pemain (retained, kosong = hapus)
- *   kdmp-mdmp/v1/{KODE}/on/{pid}    -> "1"/"0" kehadiran (retained, Last Will "0")
- *   kdmp-mdmp/v1/{KODE}/state       -> JSON state permainan (retained)
- *   kdmp-mdmp/v1/{KODE}/chat|react  -> pesan obrolan & reaksi
+ * Data room DISALIN ke beberapa broker MQTT publik gratis sekaligus
+ * (termasuk yang memakai port 443 agar tidak diblokir operator/Wi-Fi kantor).
+ * Pemain cukup terhubung ke salah satu broker untuk menemukan room.
+ * Setiap data diberi nomor versi (jam Lamport) sehingga data terbaru
+ * selalu menang dan broker yang tertinggal otomatis disusulkan.
+ *
+ * Topik: kdmp-mdmp/v1/{KODE}/meta | p/{pid} | state  -> {"v":versi,"d":data} (retained)
+ *        kdmp-mdmp/v1/{KODE}/on/{pid}                 -> "1"/"0" kehadiran (Last Will "0")
+ *        kdmp-mdmp/v1/{KODE}/chat | react             -> pesan (tidak disimpan)
  * Antarmukanya sama dengan backend Firebase & Lokal.
  * ===================================================================== */
 
 const MQTT_ESM = 'https://cdn.jsdelivr.net/npm/mqtt@5.17.0/dist/mqtt.esm.js';
 const MQTT_UMD = 'https://cdn.jsdelivr.net/npm/mqtt@5.17.0/dist/mqtt.min.js';
 const DEFAULT_BROKERS = [
-  'wss://broker.emqx.io:8084/mqtt',
-  'wss://broker.hivemq.com:8884/mqtt',
-  'wss://test.mosquitto.org:8081/mqtt',
+  { url: 'wss://broker.emqx.io:8084/mqtt' },
+  { url: 'wss://mqtt.eclipseprojects.io:443/mqtt' },
+  { url: 'wss://broker.hivemq.com:8884/mqtt' },
+  { url: 'wss://demo.tbmq.io:443/mqtt', username: 'demo' },
 ];
 const ROOT = 'kdmp-mdmp/v1';
-const CONNECT_TIMEOUT = 7000;
-const RETAINED_WAIT = 1800;
+const CONNECT_TIMEOUT = 8000;
 
-function brokers() {
+function brokerConfigs() {
   try {
     const custom = JSON.parse(localStorage.getItem('kdmp_mqtt_brokers') || 'null');
-    if (Array.isArray(custom) && custom.length) return custom;
+    if (Array.isArray(custom) && custom.length) return custom.map((x) => (typeof x === 'string' ? { url: x } : x));
   } catch { /* abaikan */ }
   return DEFAULT_BROKERS;
 }
@@ -47,149 +47,197 @@ async function loadMqtt() {
   return window.mqtt;
 }
 
-function netStatus(type, text) {
-  window.dispatchEvent(new CustomEvent('kdmp-net-status', { detail: { type, text } }));
-}
+const netStatus = (type, text) => window.dispatchEvent(new CustomEvent('kdmp-net-status', { detail: { type, text } }));
 const rand = () => Math.random().toString(36).slice(2, 10);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const td = new TextDecoder();
+const hostOf = (url) => { try { return new URL(url).hostname; } catch { return url; } };
 
 export async function createRelayBackend() {
   const mqtt = await loadMqtt();
-  const conns = {};     // url -> { client, ready: Promise }
-  const rooms = {};     // code -> cache
-  const roomBroker = {};
-  let seq = 0;
+  const rooms = {};
+  let downTimer = null; let warned = false;
 
-  function connect(url, opts = {}) {
-    return new Promise((resolve, reject) => {
-      const client = mqtt.connect(url, {
-        clientId: 'kdmp_' + rand(), clean: true, keepalive: 25,
-        reconnectPeriod: 2500, connectTimeout: CONNECT_TIMEOUT, protocolVersion: 4, ...opts,
-      });
-      let settled = false;
-      const timer = setTimeout(() => { if (!settled) { settled = true; client.end(true); reject(new Error('Waktu habis: ' + url)); } }, CONNECT_TIMEOUT + 500);
-      client.once('connect', () => { if (!settled) { settled = true; clearTimeout(timer); resolve(client); } });
-      client.on('error', (e) => { if (!settled) { settled = true; clearTimeout(timer); client.end(true); reject(e); } });
-    });
-  }
+  /* ---------------- Koneksi ke semua broker ---------------- */
+  const brokers = brokerConfigs().map((cfg) => ({ cfg, url: cfg.url, client: null, up: false, settled: false, subs: new Set() }));
+  const upCount = () => brokers.filter((b) => b.up).length;
 
-  /** Koneksi bersama ke satu broker (dipakai baca/tulis semua room di broker itu). */
-  function shared(url) {
-    if (conns[url]) return conns[url].ready;
-    const entry = { client: null };
-    entry.ready = connect(url).then((client) => {
-      entry.client = client;
-      let lostTimer = null; let warned = false;
-      client.on('offline', () => {
-        clearTimeout(lostTimer);
-        lostTimer = setTimeout(() => { warned = true; netStatus('warn', 'Koneksi internet terputus, mencoba menyambung ulang…'); }, 4000);
-      });
-      client.on('connect', () => {
-        clearTimeout(lostTimer);
-        if (warned) { warned = false; netStatus('ok', 'Tersambung kembali'); }
-      });
-      client.on('message', (topic, payload, packet) => onMessage(url, topic, payload, packet));
-      return client;
-    }).catch((err) => { delete conns[url]; throw err; });
-    conns[url] = entry;
-    return entry.ready;
-  }
-
-  async function firstBroker() {
-    let lastErr;
-    for (const url of brokers()) {
-      try { await shared(url); return url; } catch (err) { lastErr = err; console.warn('[KDMP] broker gagal', url, err?.message); }
+  function refreshNet() {
+    if (upCount() > 0) {
+      clearTimeout(downTimer); downTimer = null;
+      if (warned) { warned = false; netStatus('ok', 'Tersambung kembali ke server online'); }
+    } else if (!downTimer && brokers.some((b) => b.everUp)) {
+      downTimer = setTimeout(() => { downTimer = null; if (!upCount()) { warned = true; netStatus('warn', 'Koneksi internet terputus, mencoba menyambung ulang…'); } }, 4000);
     }
-    throw new Error('Tidak bisa terhubung ke server online. Periksa koneksi internet. (' + (lastErr?.message || '') + ')');
   }
 
-  /* ---------- Cache room & pendengar ---------- */
+  brokers.forEach((b) => {
+    b.ready = new Promise((resolve) => {
+      const client = mqtt.connect(b.url, {
+        clientId: 'kdmp_' + rand(), clean: true, keepalive: 25, reconnectPeriod: 4000,
+        connectTimeout: CONNECT_TIMEOUT, protocolVersion: 4, resubscribe: false,
+        ...(b.cfg.username ? { username: b.cfg.username, password: b.cfg.password || '' } : {}),
+      });
+      b.client = client;
+      const done = () => { if (!b.settled) { b.settled = true; resolve(); } };
+      setTimeout(done, CONNECT_TIMEOUT + 500);
+      client.on('connect', () => {
+        b.up = true; b.everUp = true; b.subs.clear(); done();
+        Object.values(rooms).forEach((r) => { if (r.attached) ensureSub(b, r.code); });
+        refreshNet();
+      });
+      client.on('close', () => { if (b.up) { b.up = false; refreshNet(); } });
+      client.on('offline', () => { b.up = false; refreshNet(); });
+      client.on('error', (e) => { console.warn('[KDMP] broker', hostOf(b.url), e?.message); done(); });
+      client.on('message', (topic, payload) => onMessage(b, topic, payload));
+    });
+  });
+
+  /** Tunggu broker: semua selesai mencoba, atau ≥1 tersambung + jeda singkat. */
+  async function waitBrokers() {
+    const all = Promise.all(brokers.map((b) => b.ready));
+    const someUp = (async () => {
+      while (!upCount()) await sleep(150);
+      await sleep(2500);
+    })();
+    await Promise.race([all, someUp, sleep(CONNECT_TIMEOUT + 1000)]);
+  }
+
+  /* ---------------- Cache room ---------------- */
   function cache(code) {
     return rooms[code] ||= {
-      meta: null, players: {}, online: {}, state: null, gotMeta: false,
+      code, attached: false, clock: 0,
+      meta: null, players: {}, state: null,
+      ver: {}, envs: {}, brokerVer: {}, online: {}, seen: new Set(),
       ls: { meta: new Set(), players: new Set(), state: new Set(), chat: new Set(), react: new Set() },
-      subscribed: null, metaWaiters: [],
+      metaWaiters: [],
     };
   }
   const fire = (r, kind, val) => r.ls[kind].forEach((fn) => { try { fn(val); } catch (e) { console.error(e); } });
-  const playersView = (r) => {
+  function playersView(r) {
     const out = {};
     for (const [id, p] of Object.entries(r.players)) {
       if (!p || typeof p.name !== 'string') continue;
-      out[id] = r.online[id] === '0' ? { ...p, online: false } : (r.online[id] === '1' ? { ...p, online: true } : p);
+      const vals = Object.values(r.online[id] || {});
+      if (vals.includes('1')) out[id] = { ...p, online: true };
+      else if (vals.includes('0')) out[id] = { ...p, online: false };
+      else out[id] = p;
     }
     return out;
+  }
+  const fireKey = (r, key) => {
+    if (key === 'meta') fire(r, 'meta', r.meta);
+    else if (key === 'state') fire(r, 'state', r.state ? safeParse(r.state) : null);
+    else fire(r, 'players', playersView(r));
   };
+  function applyKey(r, key, d) {
+    if (key === 'meta') r.meta = d || null;
+    else if (key === 'state') r.state = d || null;
+    else { const pid = key.slice(2); if (d) r.players[pid] = d; else delete r.players[pid]; }
+  }
 
-  function onMessage(url, topic, payload) {
+  function parseEnv(kind, text) {
+    if (!text) return { v: 0, d: null };
+    const obj = safeParse(text);
+    if (obj && typeof obj === 'object' && 'v' in obj && 'd' in obj) return { v: Number(obj.v) || 0, d: obj.d };
+    return { v: 1, d: kind === 'state' ? text : obj }; // format lama
+  }
+
+  function onMessage(b, topic, payload) {
     if (!topic.startsWith(ROOT + '/')) return;
     const [code, kind, id] = topic.slice(ROOT.length + 1).split('/');
     const r = rooms[code];
-    if (!r || roomBroker[code] !== url) return;
+    if (!r) return;
     const text = td.decode(payload);
-    if (kind === 'meta') {
-      r.meta = text ? safeParse(text) : null; r.gotMeta = true;
-      r.metaWaiters.splice(0).forEach((fn) => fn());
-      fire(r, 'meta', r.meta);
-    } else if (kind === 'p' && id) {
-      if (text) r.players[id] = safeParse(text); else delete r.players[id];
+
+    if (kind === 'on' && id) {
+      r.online[id] ||= {};
+      if (text) r.online[id][b.url] = text; else delete r.online[id][b.url];
       fire(r, 'players', playersView(r));
-    } else if (kind === 'on' && id) {
-      if (text) r.online[id] = text; else delete r.online[id];
-      fire(r, 'players', playersView(r));
-    } else if (kind === 'state') {
-      r.state = text || null;
-      fire(r, 'state', r.state ? safeParse(r.state) : null);
-    } else if (kind === 'chat' || kind === 'react') {
+      return;
+    }
+    if (kind === 'chat' || kind === 'react') {
       const msg = safeParse(text);
-      if (msg) fire(r, kind, { ...msg, id: msg.id || `${msg.ts || Date.now()}_${++seq}` });
+      if (!msg) return;
+      const mid = msg.id || `${msg.ts}_${msg.pid}_${msg.text || msg.emoji}`;
+      if (r.seen.has(mid)) return;
+      r.seen.add(mid);
+      if (r.seen.size > 400) r.seen = new Set([...r.seen].slice(-200));
+      fire(r, kind, { ...msg, id: mid });
+      return;
     }
+    let key;
+    if (kind === 'meta' || kind === 'state') key = kind;
+    else if (kind === 'p' && id) key = 'p/' + id;
+    else return;
+
+    const env = parseEnv(kind, text);
+    (r.brokerVer[b.url] ||= {})[key] = env.v;
+    r.clock = Math.max(r.clock, env.v);
+    const cur = r.ver[key] ?? -1;
+    if (env.v > cur) {
+      r.ver[key] = env.v; r.envs[key] = env;
+      applyKey(r, key, env.d);
+      fireKey(r, key);
+    } else if (env.v < cur && b.up) {
+      sendEnv(b, code, key, r.envs[key]); // broker tertinggal → susulkan
+    }
+    if (key === 'meta' && r.meta) r.metaWaiters.splice(0).forEach((fn) => fn());
   }
 
-  /** Langganan semua topik room di broker tertentu, lalu tunggu data tersimpan (retained). */
-  async function attach(code, url) {
+  function sendEnv(b, code, key, env, cb) {
+    if (!b.up || !env) { cb?.(new Error('offline')); return; }
+    b.client.publish(`${ROOT}/${code}/${key}`, JSON.stringify(env), { qos: 1, retain: true }, (err) => cb?.(err));
+  }
+
+  function ensureSub(b, code) {
+    if (!b.up || b.subs.has(code)) return;
+    b.subs.add(code);
+    b.client.subscribe(`${ROOT}/${code}/#`, { qos: 1 }, async (err) => {
+      if (err) { b.subs.delete(code); return; }
+      await sleep(2500);
+      // susulkan data yang belum/kurang baru di broker ini
+      const r = rooms[code];
+      if (!r || !b.up) return;
+      for (const [key, env] of Object.entries(r.envs)) {
+        if ((r.brokerVer[b.url]?.[key] ?? -1) < env.v) sendEnv(b, code, key, env);
+      }
+    });
+  }
+
+  /** Langganan room di semua broker yang tersambung, tunggu data tersimpan. */
+  async function attach(code, metaWait = 3500) {
     const r = cache(code);
-    if (r.subscribed && roomBroker[code] === url) return r.subscribed;
-    roomBroker[code] = url;
-    r.meta = null; r.players = {}; r.online = {}; r.state = null; r.gotMeta = false;
-    r.subscribed = (async () => {
-      const client = await shared(url);
-      const gotMeta = new Promise((res) => r.metaWaiters.push(res));
-      await new Promise((res, rej) => client.subscribe(`${ROOT}/${code}/#`, { qos: 1 }, (err) => (err ? rej(err) : res())));
-      await Promise.race([gotMeta, new Promise((res) => setTimeout(res, RETAINED_WAIT))]);
-      return r;
-    })();
-    r.subscribed.catch(() => { r.subscribed = null; });
-    return r.subscribed;
+    if (r.attached && r.meta) return r;
+    r.attached = true;
+    await waitBrokers();
+    if (!upCount()) return r;
+    const gotMeta = r.meta ? Promise.resolve() : new Promise((res) => r.metaWaiters.push(res));
+    brokers.forEach((b) => ensureSub(b, code));
+    const found = await Promise.race([gotMeta.then(() => true), sleep(metaWait).then(() => false)]);
+    if (found) await sleep(700); // beri kesempatan broker lain mengirim versi yang lebih baru
+    return r;
   }
 
-  /** Cari broker yang menyimpan room ini. */
-  async function locate(code) {
-    if (rooms[code]?.subscribed && roomBroker[code]) {
-      const r = await rooms[code].subscribed;
-      if (r.meta) return r;
-    }
-    const hint = sessionStorage.getItem('kdmp_broker_' + code);
-    const list = [...new Set([hint, ...brokers()].filter(Boolean))];
-    for (const url of list) {
-      try {
-        const r = await attach(code, url);
-        if (r.meta) { sessionStorage.setItem('kdmp_broker_' + code, url); return r; }
-        const c = conns[url]?.client;
-        if (c) c.unsubscribe(`${ROOT}/${code}/#`);
-        rooms[code].subscribed = null;
-      } catch (err) { console.warn('[KDMP] cek room di', url, 'gagal', err?.message); }
-    }
-    delete roomBroker[code];
-    return null;
+  /** Tulis satu kunci ke semua broker yang tersambung (minimal 1 harus berhasil). */
+  async function write(code, key, d) {
+    const r = cache(code);
+    const v = Math.max(Date.now(), r.clock + 1);
+    r.clock = v;
+    const env = { v, d: d ?? null };
+    r.ver[key] = v; r.envs[key] = env;
+    applyKey(r, key, env.d);
+    fireKey(r, key);
+    const live = brokers.filter((b) => b.up);
+    if (!live.length) throw new Error('Tidak terhubung ke server online. Periksa internet.');
+    await Promise.any(live.map((b) => new Promise((res, rej) => sendEnv(b, code, key, env, (err) => (err ? rej(err) : res())))))
+      .catch(() => { throw new Error('Gagal mengirim data ke server online'); });
   }
 
-  async function pub(code, sub, value, retain = true) {
-    const url = roomBroker[code];
-    if (!url) throw new Error('Room belum tersambung');
-    const client = await shared(url);
-    const payload = value == null ? '' : (typeof value === 'string' ? value : JSON.stringify(value));
-    await new Promise((res, rej) => client.publish(`${ROOT}/${code}/${sub}`, payload, { qos: 1, retain }, (err) => (err ? rej(err) : res())));
+  function publishRaw(code, sub, text, retain) {
+    const live = brokers.filter((b) => b.up);
+    if (!live.length) return Promise.reject(new Error('Tidak terhubung ke server online. Periksa internet.'));
+    return Promise.any(live.map((b) => new Promise((res, rej) => b.client.publish(`${ROOT}/${code}/${sub}`, text, { qos: 1, retain }, (e) => (e ? rej(e) : res())))));
   }
 
   const listen = (code, kind, cb, initial) => {
@@ -199,93 +247,90 @@ export async function createRelayBackend() {
     return () => r.ls[kind].delete(cb);
   };
 
-  const presence = {}; // `${code}|${pid}` -> client
+  const presence = {};
 
   return {
     mode: 'relay',
 
-    async getMeta(code) { return (await locate(code))?.meta || null; },
-    async getPlayers(code) { const r = await locate(code); return r ? playersView(r) : {}; },
+    /** Penjelasan saat room tidak ditemukan. */
+    notFoundHint() {
+      const n = upCount();
+      if (!n) return 'Tidak bisa terhubung ke server online. Coba ganti jaringan (Wi-Fi ↔ data seluler) lalu muat ulang.';
+      return `Room tidak ditemukan (terhubung ke ${n}/${brokers.length} server). Cek kodenya, atau minta host membuat room baru.`;
+    },
+
+    async getMeta(code) { const r = await attach(code); return r.meta || null; },
+    async getPlayers(code) { const r = await attach(code); return playersView(r); },
     async createRoom(code, meta) {
-      const url = await firstBroker();
-      const r = await attach(code, url);
+      const r = await attach(code, 1200);
+      if (!upCount()) throw new Error('Tidak bisa terhubung ke server online. Coba ganti jaringan lalu muat ulang.');
       const fresh = r.meta && r.meta.status !== 'closed' && Date.now() - (r.meta.createdAt || 0) < 24 * 3600 * 1000;
       if (fresh) throw new Error('Kode room sedang dipakai');
-      // bersihkan sisa data lama dengan kode yang sama
-      for (const pid of new Set([...Object.keys(r.players), ...Object.keys(r.online)])) {
-        await pub(code, `p/${pid}`, null); await pub(code, `on/${pid}`, null);
-      }
-      if (r.state) await pub(code, 'state', null);
-      r.players = {}; r.online = {}; r.state = null;
-      sessionStorage.setItem('kdmp_broker_' + code, url);
-      r.meta = meta;
-      await pub(code, 'meta', meta);
+      for (const pid of Object.keys(r.players)) await write(code, 'p/' + pid, null);
+      for (const pid of Object.keys(r.online)) await publishRaw(code, `on/${pid}`, '', true).catch(() => {});
+      r.online = {};
+      if (r.state) await write(code, 'state', null);
+      await write(code, 'meta', meta);
     },
-    async updateMeta(code, patch) {
-      const r = cache(code);
-      r.meta = { ...(r.meta || {}), ...patch };
-      await pub(code, 'meta', r.meta);
-    },
-    async putPlayer(code, pid, data) {
-      cache(code).players[pid] = data;
-      await pub(code, `p/${pid}`, data);
-    },
+    async updateMeta(code, patch) { await write(code, 'meta', { ...(cache(code).meta || {}), ...patch }); },
+    async putPlayer(code, pid, data) { await write(code, 'p/' + pid, data); },
     async updatePlayer(code, pid, patch) {
       const r = cache(code);
       if (!r.players[pid]) return;
-      if ('online' in patch) { r.online[pid] = patch.online ? '1' : '0'; await pub(code, `on/${pid}`, r.online[pid]); }
+      if ('online' in patch) {
+        const val = patch.online ? '1' : '0';
+        r.online[pid] = Object.fromEntries(brokers.filter((b) => b.up).map((b) => [b.url, val]));
+        fire(r, 'players', playersView(r));
+        await publishRaw(code, `on/${pid}`, val, true).catch(() => {});
+      }
       const rest = { ...patch }; delete rest.online;
-      if (Object.keys(rest).length) { r.players[pid] = { ...r.players[pid], ...rest }; await pub(code, `p/${pid}`, r.players[pid]); }
+      if (Object.keys(rest).length) await write(code, 'p/' + pid, { ...r.players[pid], ...rest });
     },
     async removePlayer(code, pid) {
       const key = `${code}|${pid}`;
-      if (presence[key]) { presence[key].end(true); delete presence[key]; }
-      delete cache(code).players[pid];
-      await pub(code, `p/${pid}`, null);
-      await pub(code, `on/${pid}`, null);
+      if (presence[key]) { presence[key].forEach((c) => c.end(true)); delete presence[key]; }
+      await write(code, 'p/' + pid, null);
+      await publishRaw(code, `on/${pid}`, '', true).catch(() => {});
     },
-    async setState(code, state) {
-      const raw = state ? JSON.stringify(state) : null;
-      cache(code).state = raw;
-      await pub(code, 'state', raw);
-    },
+    async setState(code, state) { await write(code, 'state', state ? JSON.stringify(state) : null); },
 
     onMeta(code, cb) { return listen(code, 'meta', cb, (r) => r.meta); },
     onPlayers(code, cb) { return listen(code, 'players', cb, playersView); },
     onState(code, cb) { return listen(code, 'state', cb, (r) => (r.state ? safeParse(r.state) : null)); },
 
-    async sendChat(code, msg) { await pub(code, 'chat', { ...msg, id: `${Date.now()}_${rand()}` }, false); },
+    async sendChat(code, msg) { await publishRaw(code, 'chat', JSON.stringify({ ...msg, id: `${Date.now()}_${rand()}` }), false); },
     onChat(code, cb) { return listen(code, 'chat', cb); },
-    async sendReaction(code, react) { await pub(code, 'react', { ...react, id: `${Date.now()}_${rand()}` }, false); },
+    async sendReaction(code, react) { await publishRaw(code, 'react', JSON.stringify({ ...react, id: `${Date.now()}_${rand()}` }), false); },
     onReaction(code, cb) { return listen(code, 'react', cb); },
 
-    /** Kehadiran: koneksi khusus dengan Last Will → otomatis "offline" saat HP tidur/putus. */
+    /** Kehadiran di tiap broker dengan Last Will "0" → otomatis offline saat HP tidur/putus. */
     setupPresence(code, pid) {
-      const url = roomBroker[code];
       const key = `${code}|${pid}`;
-      if (!url || presence[key]) return () => {};
+      if (presence[key]) return () => {};
       const topic = `${ROOT}/${code}/on/${pid}`;
-      const client = mqtt.connect(url, {
-        clientId: 'kdmp_on_' + rand(), clean: true, keepalive: 20, reconnectPeriod: 3000, connectTimeout: CONNECT_TIMEOUT,
-        protocolVersion: 4, will: { topic, payload: '0', qos: 1, retain: true },
+      const clients = brokers.filter((b) => b.everUp).map((b) => {
+        const c = mqtt.connect(b.url, {
+          clientId: 'kdmp_on_' + rand(), clean: true, keepalive: 20, reconnectPeriod: 4000, connectTimeout: CONNECT_TIMEOUT,
+          protocolVersion: 4, will: { topic, payload: '0', qos: 1, retain: true },
+          ...(b.cfg.username ? { username: b.cfg.username, password: b.cfg.password || '' } : {}),
+        });
+        c.on('connect', () => c.publish(topic, '1', { qos: 1, retain: true }));
+        c.on('error', () => {});
+        return c;
       });
-      client.on('connect', () => client.publish(topic, '1', { qos: 1, retain: true }));
-      client.on('error', (e) => console.warn('[KDMP presence]', e?.message));
-      presence[key] = client;
-      const off = () => { try { client.publish(topic, '0', { qos: 0, retain: true }); } catch { /* abaikan */ } };
-      const onVis = () => { if (document.visibilityState === 'visible' && client.connected) client.publish(topic, '1', { qos: 1, retain: true }); };
+      presence[key] = clients;
+      const off = () => clients.forEach((c) => { try { c.publish(topic, '0', { qos: 0, retain: true }); } catch { /* abaikan */ } });
+      const onVis = () => { if (document.visibilityState === 'visible') clients.forEach((c) => c.connected && c.publish(topic, '1', { qos: 1, retain: true })); };
       window.addEventListener('pagehide', off);
       document.addEventListener('visibilitychange', onVis);
       return () => {
         window.removeEventListener('pagehide', off);
         document.removeEventListener('visibilitychange', onVis);
-        if (presence[key] === client) delete presence[key];
-        client.end(true);
+        if (presence[key] === clients) delete presence[key];
+        clients.forEach((c) => c.end(true));
       };
     },
-    async goOffline(code, pid) {
-      await pub(code, `on/${pid}`, '0').catch(() => {});
-    },
+    async goOffline(code, pid) { await publishRaw(code, `on/${pid}`, '0', true).catch(() => {}); },
   };
 }
 

@@ -21,7 +21,7 @@ Pilih **salah satu** tombol di bawah. Login dengan akun GitHub, klik *Deploy*, d
 2. Ikuti 4 langkah di layar (ada tombol ke Firebase Console & tombol salin Rules), tempel konfigurasi, klik **Uji & Hubungkan**.
 3. Buat room, lalu bagikan tautan dari tombol **🔗 Salin Tautan**. Tautan itu sudah membawa pengaturan online, jadi teman Anda **tinggal klik** tanpa mengatur apa pun.
 
-> Tanpa Firebase pun game sudah **online antar-HP** (beda kota/operator) lewat server perantara MQTT publik gratis (EMQX, cadangan HiveMQ & Mosquitto). Room tersimpan di server, jadi host boleh berpindah aplikasi. Server publik tidak menjamin waktu aktif; untuk acara penting pakai Firebase. Tambahkan `?lokal=1` di URL untuk memaksa Mode Lokal.
+> Tanpa Firebase pun game sudah **online antar-HP** (beda kota/operator) lewat beberapa server perantara MQTT publik gratis sekaligus (EMQX, Eclipse, HiveMQ, TBMQ; sebagian lewat port 443). Room tersimpan di server, jadi host boleh berpindah aplikasi. Server publik tidak menjamin waktu aktif; untuk acara penting pakai Firebase. Tambahkan `?lokal=1` di URL untuk memaksa Mode Lokal.
 
 ---
 

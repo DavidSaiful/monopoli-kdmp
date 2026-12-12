@@ -22,7 +22,7 @@ export const firebaseConfig = {
   appId: '',
 };
 
-import { createRelayBackend } from './relay-backend.js?v=20261212b';
+import { createRelayBackend } from './relay-backend.js?v=20261212c';
 
 const FIREBASE_VERSION = '10.12.2';
 const ROOT = 'rooms';

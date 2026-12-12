@@ -14,14 +14,14 @@
 import {
   createBackend, parseConfigText, testConnection, saveRuntimeConfig, clearRuntimeConfig,
   getConfigSource, getActiveConfig, encodeConfig,
-} from './firebase-config.js?v=20261212b';
+} from './firebase-config.js?v=20261212c';
 import {
   TILES, GROUPS, CARDS, DECK_INFO, DIST_RENT, INFRA_MULT,
   START_MONEY, GO_SALARY, AUDIT_INDEX, AUDIT_FINE, MAX_AUDIT_TRIES,
   MIN_PLAYERS, MAX_PLAYERS, UNMORTGAGE_RATE, UNIT_NAME, TOP_UNIT_NAME,
   PLAYER_COLORS, PLAYER_TOKENS, BOT_NAMES, BOT_LINES, REACTIONS,
-} from './kdmp-mbg-data.js?v=20261212b';
-import { sfx } from './sound.js?v=20261212b';
+} from './kdmp-mbg-data.js?v=20261212c';
+import { sfx } from './sound.js?v=20261212c';
 
 /* =====================================================================
  * UTILITAS
@@ -1304,7 +1304,7 @@ async function onJoinRoom() {
   if (!/^[A-Z]{4,6}$/.test(code)) { toast('Kode room harus 4–6 huruf', 'err'); return; }
   await withBusy($('btn-join'), async () => {
     const meta = await App.backend.getMeta(code);
-    if (!meta || meta.status === 'closed') { toast('Room tidak ditemukan', 'err'); return; }
+    if (!meta || meta.status === 'closed') { toast(App.backend.notFoundHint?.() || 'Room tidak ditemukan', 'err'); return; }
     const players = await App.backend.getPlayers(code);
     if (players[App.me.id]) { await enterRoom(code); return; }
     if (meta.status !== 'lobby') { toast('Permainan di room ini sudah dimulai', 'err'); return; }
@@ -1537,7 +1537,7 @@ function toast(msg, type = '') {
   el.className = `toast ${type}`;
   el.textContent = msg;
   $('toast-wrap').appendChild(el);
-  setTimeout(() => el.remove(), 3200);
+  setTimeout(() => el.remove(), Math.min(9000, 2600 + msg.length * 45));
 }
 
 function humanAct(fn) {
