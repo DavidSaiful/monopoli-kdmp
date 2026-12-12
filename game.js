@@ -1715,6 +1715,23 @@ function bindSetupWizard() {
   });
 }
 
+const MODE_ICONS = {
+  online: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8.8a15 15 0 0 1 20 0"/><path d="M5 12.6a10 10 0 0 1 14 0"/><path d="M8.5 16.4a5 5 0 0 1 7 0"/><circle cx="12" cy="20" r="1.3" fill="currentColor"/></svg>',
+  local: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M10.5 18.5h3"/></svg>',
+  warn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8.8a15 15 0 0 1 4.2-2.8M10 5.1a15 15 0 0 1 12 3.7"/><path d="M5 12.6a10 10 0 0 1 3.5-2.2M14.5 10.2a10 10 0 0 1 4.5 2.4"/><path d="M8.5 16.4a5 5 0 0 1 7 0"/><path d="M3 3l18 18"/></svg>',
+};
+
+/** Tanda status koneksi di header: ikon bulat + label. */
+function setModeBadge(kind, label, info) {
+  const b = $('mode-badge');
+  b.classList.remove('online', 'local', 'warn');
+  b.classList.add(kind);
+  b.querySelector('.mb-icon').innerHTML = MODE_ICONS[kind];
+  b.querySelector('.mb-label').textContent = label;
+  if (info) b.dataset.info = info;
+  b.setAttribute('aria-label', `Status: ${label}`);
+}
+
 /* =====================================================================
  * INISIALISASI
  * ===================================================================== */
@@ -1724,11 +1741,15 @@ async function init() {
   updateMuteBtn();
 
   App.backend = await createBackend();
-  window.addEventListener('kdmp-p2p-status', (e) => toast(e.detail.text, e.detail.type === 'ok' ? '' : 'err'));
-  const badge = $('mode-badge');
+  window.addEventListener('kdmp-p2p-status', (e) => {
+    const { type, text } = e.detail;
+    toast(text, type === 'ok' ? '' : 'err');
+    if (type === 'ok') setModeBadge('online', 'Online');
+    else setModeBadge('warn', 'Putus', 'Koneksi ke host terputus. Game mencoba menyambung ulang otomatis.');
+  });
+  $('mode-badge').addEventListener('click', () => toast($('mode-badge').dataset.info || 'Memuat…'));
   if (App.backend.mode === 'online') {
-    badge.textContent = '● Online';
-    badge.classList.add('online');
+    setModeBadge('online', 'Online', 'Mode Online (Firebase): main bareng antar-HP.');
     $('online-notice').classList.remove('hidden');
     $('online-project').textContent = getActiveConfig()?.projectId || '-';
     if (getConfigSource() === 'file') {
@@ -1736,12 +1757,10 @@ async function init() {
       $('btn-open-setup-2').classList.add('hidden');
     }
   } else if (App.backend.mode === 'p2p') {
-    badge.textContent = '● Online';
-    badge.classList.add('online');
+    setModeBadge('online', 'Online', 'Mode Online: main bareng antar-HP. HP pembuat room harus tetap membuka game.');
     $('p2p-notice').classList.remove('hidden');
   } else {
-    badge.textContent = '● Mode Lokal';
-    badge.classList.add('local');
+    setModeBadge('local', 'Lokal', 'Mode Lokal: hanya bisa main di HP ini (lawan Bot).');
     $('local-notice').classList.remove('hidden');
   }
 
