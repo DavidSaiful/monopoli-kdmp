@@ -1281,8 +1281,16 @@ async function onCreateRoom() {
   if (!name) return;
   await withBusy($('btn-create'), async () => {
     let code = genCode();
-    for (let i = 0; i < 8 && (await App.backend.getMeta(code)); i++) code = genCode();
-    await App.backend.createRoom(code, { hostId: App.me.id, status: 'lobby', createdAt: Date.now() });
+    const meta = { hostId: App.me.id, status: 'lobby', createdAt: Date.now() };
+    if (App.backend.mode === 'p2p') {
+      // P2P: kode bentrok langsung ditolak server sinyal → coba kode lain
+      for (let i = 0; ; i++) {
+        try { await App.backend.createRoom(code, meta); break; } catch (err) { if (i >= 4) throw err; code = genCode(); }
+      }
+    } else {
+      for (let i = 0; i < 8 && (await App.backend.getMeta(code)); i++) code = genCode();
+      await App.backend.createRoom(code, meta);
+    }
     await App.backend.putPlayer(code, App.me.id, { name, isBot: false, online: true, joinedAt: Date.now() });
     sfx.invest();
     await enterRoom(code);
@@ -1673,6 +1681,7 @@ function setSetupStatus(text, kind) {
 function bindSetupWizard() {
   $('btn-open-setup').addEventListener('click', openSetup);
   $('btn-open-setup-2').addEventListener('click', openSetup);
+  $('btn-open-setup-3').addEventListener('click', openSetup);
   $('btn-copy-rules').addEventListener('click', () => copyText($('rules-text').textContent, 'Rules disalin, tempel di tab Rules lalu Publish'));
   $('btn-setup-clear').addEventListener('click', () => {
     if (!confirm('Putuskan Mode Online di browser ini?')) return;
@@ -1715,6 +1724,7 @@ async function init() {
   updateMuteBtn();
 
   App.backend = await createBackend();
+  window.addEventListener('kdmp-p2p-status', (e) => toast(e.detail.text, e.detail.type === 'ok' ? '' : 'err'));
   const badge = $('mode-badge');
   if (App.backend.mode === 'online') {
     badge.textContent = '● Online';
@@ -1725,6 +1735,10 @@ async function init() {
       $('online-hint').textContent = 'Dikonfigurasi lewat file firebase-config.js.';
       $('btn-open-setup-2').classList.add('hidden');
     }
+  } else if (App.backend.mode === 'p2p') {
+    badge.textContent = '● Online';
+    badge.classList.add('online');
+    $('p2p-notice').classList.remove('hidden');
   } else {
     badge.textContent = '● Mode Lokal';
     badge.classList.add('local');

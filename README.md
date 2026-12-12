@@ -21,7 +21,7 @@ Pilih **salah satu** tombol di bawah. Login dengan akun GitHub, klik *Deploy*, d
 2. Ikuti 4 langkah di layar (ada tombol ke Firebase Console & tombol salin Rules), tempel konfigurasi, klik **Uji & Hubungkan**.
 3. Buat room, lalu bagikan tautan dari tombol **🔗 Salin Tautan**. Tautan itu sudah membawa pengaturan online, jadi teman Anda **tinggal klik** tanpa mengatur apa pun.
 
-> Tanpa langkah ini game tetap bisa dimainkan dalam **Mode Lokal** (lawan Bot di satu perangkat).
+> Tanpa Firebase pun game sudah **online antar-HP** lewat koneksi langsung (WebRTC/PeerJS): buat room, bagikan kode. Syaratnya HP pembuat room tetap membuka game selama bermain. Firebase membuat room tetap hidup walau host menutup game. Tambahkan `?lokal=1` di URL untuk memaksa Mode Lokal.
 
 ---
 
@@ -33,6 +33,7 @@ Pilih **salah satu** tombol di bawah. Login dengan akun GitHub, klik *Deploy*, d
 | `kdmp-mbg-data.js` | 40 petak, harga, bagi hasil, 12 kartu Dana Desa + 12 kartu Program BGN |
 | `sound.js` | Efek suara sintetis (Web Audio API) |
 | `firebase-config.js` | Konfigurasi Firebase + backend Online / Mode Lokal |
+| `p2p-backend.js` | Mode Online tanpa setup (WebRTC antar-HP via PeerJS) |
 | `game.js` | Logika permainan, giliran, Bot AI, chat/reaksi, investasi, audit, wizard Mode Online |
 | `netlify.toml`, `.nojekyll` | Konfigurasi deploy Netlify & GitHub Pages |
 

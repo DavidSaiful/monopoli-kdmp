@@ -22,6 +22,8 @@ export const firebaseConfig = {
   appId: '',
 };
 
+import { createP2PBackend } from './p2p-backend.js';
+
 const FIREBASE_VERSION = '10.12.2';
 const ROOT = 'rooms';
 const STORE_KEY = 'kdmp_fb_config';
@@ -136,14 +138,21 @@ export async function testConnection(cfg) {
   }
 }
 
-/** Pilih backend: Firebase jika terkonfigurasi, selain itu Mode Lokal. */
+/** Pilih backend: Firebase (jika diatur) → Online P2P (tanpa setup) → Mode Lokal. */
 export async function createBackend() {
   absorbConfigFromHash();
   if (isFirebaseConfigured()) {
     try {
       return await createFirebaseBackend(getActiveConfig());
     } catch (err) {
-      console.error('[KDMP] Gagal memuat Firebase, beralih ke Mode Lokal:', err);
+      console.error('[KDMP] Gagal memuat Firebase, coba Online P2P:', err);
+    }
+  }
+  if (!/[?&]lokal=1/.test(location.search)) {
+    try {
+      return await createP2PBackend();
+    } catch (err) {
+      console.error('[KDMP] Online P2P tidak tersedia, beralih ke Mode Lokal:', err);
     }
   }
   return createLocalBackend();
