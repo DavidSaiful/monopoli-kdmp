@@ -87,6 +87,7 @@ const App = {
   botTimer: null,
   turnTimer: null, // { key, at, warned } — batas waktu langkah pemain manusia
   modalTile: null,
+  finPid: null,
   chatSeen: new Set(),
   winShownFor: null,
   busy: false,
@@ -130,9 +131,43 @@ function rentFor(s, idx, diceTotal) {
   return 0;
 }
 
+/* ---------- Laporan keuangan & Pinjaman KUR ---------- */
+const KUR_AMOUNT = 5_000_000;   // plafon per paket
+const KUR_MAX = 2;              // maks. paket berjalan bersamaan
+const KUR_TENOR = 5;            // angsuran tiap melewati MULAI
+const KUR_RATE = 0.06;          // bunga flat 6% per paket
+const KUR_POKOK = KUR_AMOUNT / KUR_TENOR;
+const KUR_BUNGA = Math.round((KUR_AMOUNT * KUR_RATE) / KUR_TENOR);
+
+const FIN_CATS = {
+  in: {
+    shu: '💰 SHU & Dana Desa (MULAI)', bagi: '🤝 Bagi hasil diterima', kartu: '🃏 Kartu Dana Desa/BGN',
+    bazar: '🎪 Kas Panen Raya', jual: '🔻 Jual unit usaha', gadai: '🏦 Gadai aset', kur: '🏛️ Pencairan KUR',
+  },
+  out: {
+    invest: '🏪 Beli aset/unit usaha', bangun: '🏗️ Bangun Gerai/SPPG', bagi: '💸 Bagi hasil dibayar',
+    pajak: '🧾 Pajak & retribusi', kartu: '🃏 Kartu Dana Desa/BGN', denda: '🔍 Denda audit',
+    tebus: '🔓 Tebus gadai', kurPokok: '🏛️ Angsuran pokok KUR', kurBunga: '📈 Bunga KUR',
+  },
+};
+
+function finOf(p) {
+  if (!p.fin) p.fin = { in: {}, out: {}, tx: [] };
+  return p.fin;
+}
+/** Catat arus kas pemain: dir 'in' | 'out'. */
+function book(s, pid, dir, cat, amount, note = '') {
+  if (!pid || !s.p[pid] || !(amount > 0)) return;
+  const f = finOf(s.p[pid]);
+  f[dir][cat] = (f[dir][cat] || 0) + amount;
+  f.tx.push({ n: s.turnCount, d: dir, c: cat, a: amount, k: note });
+  if (f.tx.length > 25) f.tx = f.tx.slice(-25);
+}
+const kurDebt = (p) => (p.loans || []).reduce((sum, l) => sum + l.left * l.pokok, 0);
+
 function netWorth(s, pid) {
   const p = s.p[pid];
-  let total = p.money;
+  let total = p.money - kurDebt(p);
   ownedIdx(s, pid).forEach((i) => {
     const t = TILES[i];
     const pr = s.props[i];
@@ -142,8 +177,9 @@ function netWorth(s, pid) {
   return total;
 }
 
-function credit(s, pid, amount) {
+function credit(s, pid, amount, cat = 'kartu', note = '') {
   s.p[pid].money += amount;
+  book(s, pid, 'in', cat, amount, note);
 }
 
 /** Jual unit & gadaikan aset otomatis bila dana kurang. */
@@ -158,6 +194,7 @@ function raiseFunds(s, pid, need) {
     const i = withBuildings[0];
     s.props[i].level -= 1;
     p.money += GROUPS[TILES[i].group].houseCost / 2;
+    book(s, pid, 'in', 'jual', GROUPS[TILES[i].group].houseCost / 2, `Likuidasi ${TILES[i].short || TILES[i].name}`);
     sold++;
   }
   while (p.money < need) {
@@ -169,6 +206,7 @@ function raiseFunds(s, pid, need) {
     const i = candidates[0];
     s.props[i].mortgaged = true;
     p.money += TILES[i].mortgage;
+    book(s, pid, 'in', 'gadai', TILES[i].mortgage, `Likuidasi ${TILES[i].short || TILES[i].name}`);
     mortgaged++;
   }
   if (sold || mortgaged) {
@@ -179,8 +217,9 @@ function raiseFunds(s, pid, need) {
 function declareBankrupt(s, pid, to) {
   const p = s.p[pid];
   const toPlayer = to && to !== 'bank' && to !== 'pot' ? to : null;
-  if (toPlayer) s.p[toPlayer].money += p.money;
+  if (toPlayer) { s.p[toPlayer].money += p.money; book(s, toPlayer, 'in', 'bagi', p.money, `Sisa dana ${p.name} (bangkrut)`); }
   else if (to === 'pot') s.pot += p.money;
+  p.loans = [];
   ownedIdx(s, pid).forEach((i) => {
     if (toPlayer) { s.props[i].owner = toPlayer; s.props[i].level = 0; }
     else delete s.props[i];
@@ -194,14 +233,18 @@ function declareBankrupt(s, pid, to) {
 }
 
 /** Tagih pembayaran. `to`: 'bank' | 'pot' | id pemain. Return false jika bangkrut. */
-function charge(s, pid, amount, to) {
+function charge(s, pid, amount, to, cat = 'kartu', note = '') {
   const p = s.p[pid];
   if (amount <= 0 || p.bankrupt) return true;
   if (p.money < amount) raiseFunds(s, pid, amount);
   if (p.money >= amount) {
     p.money -= amount;
+    book(s, pid, 'out', cat, amount, note);
     if (to === 'pot') s.pot += amount;
-    else if (to && to !== 'bank') s.p[to].money += amount;
+    else if (to && to !== 'bank') {
+      s.p[to].money += amount;
+      book(s, to, 'in', cat === 'bagi' ? 'bagi' : 'kartu', amount, `dari ${p.name}${note ? ` · ${note}` : ''}`);
+    }
     return true;
   }
   declareBankrupt(s, pid, to);
@@ -216,11 +259,30 @@ function moveSteps(s, pid, steps) {
   p.pos = to;
   ev(s, { t: 'move', pid, to, walk: steps > 0 });
   if (steps > 0 && to < from) {
-    credit(s, pid, GO_SALARY);
+    credit(s, pid, GO_SALARY, 'shu', 'Lewat MULAI');
     log(s, `💰 ${p.name} melewati MULAI: pencairan SHU & Dana Desa ${rupiah(GO_SALARY)}.`);
     fx(s, 'coin');
+    payKurInstallments(s, pid);
   }
 }
+/** Angsuran KUR otomatis setiap melewati MULAI (pokok + bunga per paket). */
+function payKurInstallments(s, pid) {
+  const p = s.p[pid];
+  if (!p.loans?.length) return;
+  for (const loan of [...p.loans]) {
+    if (p.bankrupt) return;
+    const total = loan.pokok + loan.bunga;
+    const no = loan.tenor - loan.left + 1;
+    if (!charge(s, pid, loan.pokok, 'bank', 'kurPokok', `Angsuran ${no}/${loan.tenor}`)) return;
+    if (!charge(s, pid, loan.bunga, 'bank', 'kurBunga', `Angsuran ${no}/${loan.tenor}`)) return;
+    loan.left -= 1;
+    log(s, `🏛️ ${p.name} membayar angsuran KUR ke-${no}/${loan.tenor}: ${rupiah(total)} (pokok ${rupiah(loan.pokok)} + bunga ${rupiah(loan.bunga)}).`);
+  }
+  const before = p.loans.length;
+  p.loans = p.loans.filter((l) => l.left > 0);
+  if (p.loans.length < before) log(s, `✅ ${p.name} melunasi ${before - p.loans.length} paket KUR.`);
+}
+
 function moveToTile(s, pid, idx) {
   const steps = (idx - s.p[pid].pos + 40) % 40;
   if (steps > 0) moveSteps(s, pid, steps);
@@ -262,7 +324,7 @@ function landOn(s, pid, diceTotal, depth = 0, opts = {}) {
         const owner = s.p[pr.owner];
         log(s, `💸 ${p.name} membayar bagi hasil ${rupiah(rent)} kepada ${owner.name} (${t.short}).`);
         fx(s, 'pay');
-        charge(s, pid, rent, pr.owner);
+        charge(s, pid, rent, pr.owner, 'bagi', t.short || t.name);
       }
       break;
     }
@@ -275,12 +337,12 @@ function landOn(s, pid, diceTotal, depth = 0, opts = {}) {
     case 'tax':
       log(s, `🧾 ${p.name} membayar ${t.name} ${rupiah(t.amount)} ke kas Bazar Desa.`);
       fx(s, 'pay');
-      charge(s, pid, t.amount, 'pot');
+      charge(s, pid, t.amount, 'pot', 'pajak', t.name);
       break;
     case 'bazar':
       if (s.pot > 0) {
         log(s, `🎪 PANEN RAYA! ${p.name} mengambil kas kontribusi pangan ${rupiah(s.pot)}.`);
-        credit(s, pid, s.pot);
+        credit(s, pid, s.pot, 'bazar', 'Panen Raya');
         s.pot = 0;
         fx(s, 'coin');
       } else {
@@ -312,8 +374,8 @@ function drawCard(s, pid, key, diceTotal, depth) {
 
   switch (card.type) {
     case 'money':
-      if (card.amount >= 0) { credit(s, pid, card.amount); fx(s, 'coin'); }
-      else { fx(s, 'pay'); charge(s, pid, -card.amount, 'pot'); }
+      if (card.amount >= 0) { credit(s, pid, card.amount, 'kartu', DECK_INFO[key].title); fx(s, 'coin'); }
+      else { fx(s, 'pay'); charge(s, pid, -card.amount, 'pot', 'kartu', DECK_INFO[key].title); }
       break;
     case 'goto':
       if (card.to === p.pos) break;
@@ -343,7 +405,7 @@ function drawCard(s, pid, key, diceTotal, depth) {
       if (total > 0) {
         log(s, `🔧 ${p.name}: ${units} gerai & ${tops} sentra → bayar ${rupiah(total)}.`);
         fx(s, 'pay');
-        charge(s, pid, total, 'pot');
+        charge(s, pid, total, 'pot', 'kartu', 'Pemeliharaan unit');
       } else {
         log(s, `🔧 ${p.name} belum punya unit bangunan, tidak perlu membayar.`);
       }
@@ -351,7 +413,7 @@ function drawCard(s, pid, key, diceTotal, depth) {
     }
     case 'collectEach':
       s.order.forEach((oid) => {
-        if (oid !== pid && !s.p[oid].bankrupt) charge(s, oid, card.amount, pid);
+        if (oid !== pid && !s.p[oid].bankrupt) charge(s, oid, card.amount, pid, 'kartu', DECK_INFO[key].title);
       });
       fx(s, 'coin');
       break;
@@ -359,7 +421,7 @@ function drawCard(s, pid, key, diceTotal, depth) {
       fx(s, 'pay');
       for (const oid of s.order) {
         if (oid !== pid && !s.p[oid].bankrupt) {
-          if (!charge(s, pid, card.amount, oid)) break;
+          if (!charge(s, pid, card.amount, oid, 'kartu', DECK_INFO[key].title)) break;
         }
       }
       break;
@@ -430,7 +492,7 @@ function doRoll(s) {
       if (p.auditTries >= MAX_AUDIT_TRIES) {
         log(s, `🧾 ${p.name} gagal 3 kali, wajib membayar denda administrasi ${rupiah(AUDIT_FINE)}.`);
         fx(s, 'pay');
-        if (charge(s, pid, AUDIT_FINE, 'pot')) {
+        if (charge(s, pid, AUDIT_FINE, 'pot', 'denda', 'Gagal audit 3x')) {
           p.inAudit = false;
           p.auditTries = 0;
           moveSteps(s, pid, total);
@@ -466,6 +528,7 @@ function doBuy(s) {
   const p = s.p[pid];
   if (p.money < t.price || s.props[idx]) return false;
   p.money -= t.price;
+  book(s, pid, 'out', 'invest', t.price, t.short || t.name);
   s.props[idx] = { owner: pid, level: 0, mortgaged: false };
   log(s, `🏪 ${p.name} berinvestasi pada ${t.name} senilai ${rupiah(t.price)}.`);
   fx(s, 'invest');
@@ -489,7 +552,7 @@ function doSkip(s) {
 function doPayFine(s) {
   const p = s.p[curId(s)];
   if (s.phase !== 'roll' || !p.inAudit || p.money < AUDIT_FINE) return false;
-  charge(s, p.id, AUDIT_FINE, 'pot');
+  charge(s, p.id, AUDIT_FINE, 'pot', 'denda', 'Bebas audit');
   p.inAudit = false;
   p.auditTries = 0;
   log(s, `🧾 ${p.name} membayar denda administrasi ${rupiah(AUDIT_FINE)} dan bebas dari audit.`);
@@ -556,6 +619,7 @@ function doBuild(s, idx) {
   const t = TILES[idx];
   const cost = GROUPS[t.group].houseCost;
   s.p[pid].money -= cost;
+  book(s, pid, 'out', 'bangun', cost, t.short || t.name);
   s.props[idx].level += 1;
   const lv = s.props[idx].level;
   log(s, lv === 5
@@ -571,6 +635,7 @@ function doSell(s, idx) {
   const value = GROUPS[t.group].houseCost / 2;
   s.props[idx].level -= 1;
   s.p[pid].money += value;
+  book(s, pid, 'in', 'jual', value, t.short || t.name);
   log(s, `🔻 ${s.p[pid].name} menjual 1 unit di ${t.name} (+${rupiah(value)}).`);
   fx(s, 'coin');
   return true;
@@ -580,6 +645,7 @@ function doMortgage(s, idx) {
   if (!canManage(s, pid) || !canMortgage(s, pid, idx)) return false;
   s.props[idx].mortgaged = true;
   s.p[pid].money += TILES[idx].mortgage;
+  book(s, pid, 'in', 'gadai', TILES[idx].mortgage, TILES[idx].short || TILES[idx].name);
   log(s, `🏦 ${s.p[pid].name} menggadaikan ${TILES[idx].name} (+${rupiah(TILES[idx].mortgage)}).`);
   fx(s, 'coin');
   return true;
@@ -590,7 +656,44 @@ function doUnmortgage(s, idx) {
   const cost = unmortgageCost(idx);
   s.props[idx].mortgaged = false;
   s.p[pid].money -= cost;
+  book(s, pid, 'out', 'tebus', cost, TILES[idx].short || TILES[idx].name);
   log(s, `🔓 ${s.p[pid].name} menebus gadai ${TILES[idx].name} (${rupiah(cost)}).`);
+  fx(s, 'pay');
+  return true;
+}
+
+/* ---------- Pinjaman KUR ---------- */
+function canTakeKur(s, pid) {
+  const p = s?.p[pid];
+  return !!p && !p.bankrupt && s.phase !== 'ended' && curId(s) === pid
+    && ['roll', 'action', 'buy'].includes(s.phase) && (p.loans || []).length < KUR_MAX;
+}
+function doTakeKur(s) {
+  const pid = curId(s);
+  if (!canTakeKur(s, pid)) return false;
+  const p = s.p[pid];
+  (p.loans ||= []).push({ pokok: KUR_POKOK, bunga: KUR_BUNGA, tenor: KUR_TENOR, left: KUR_TENOR, at: s.turnCount });
+  p.money += KUR_AMOUNT;
+  book(s, pid, 'in', 'kur', KUR_AMOUNT, `Paket ${p.loans.length}`);
+  log(s, `🏛️ ${p.name} menerima pinjaman KUR ${rupiah(KUR_AMOUNT)} untuk tambah modal (angsuran ${rupiah(KUR_POKOK + KUR_BUNGA)} × ${KUR_TENOR} tiap lewat MULAI).`);
+  fx(s, 'coin');
+  return true;
+}
+function kurPayoff(p) { return p.loans?.length ? p.loans[0].left * p.loans[0].pokok : 0; }
+function canRepayKur(s, pid) {
+  const p = s?.p[pid];
+  return canManage(s, pid) && !!p.loans?.length && p.money >= kurPayoff(p);
+}
+/** Pelunasan dipercepat paket tertua: bayar sisa pokok, sisa bunga dibebaskan. */
+function doRepayKur(s) {
+  const pid = curId(s);
+  if (!canRepayKur(s, pid)) return false;
+  const p = s.p[pid];
+  const amt = kurPayoff(p);
+  p.money -= amt;
+  book(s, pid, 'out', 'kurPokok', amt, 'Pelunasan dipercepat');
+  p.loans.shift();
+  log(s, `✅ ${p.name} melunasi 1 paket KUR lebih cepat (${rupiah(amt)}), sisa bunga dibebaskan.`);
   fx(s, 'pay');
   return true;
 }
@@ -783,6 +886,7 @@ function botAct() {
       if (!lateGame && p.money > 4_000_000) return act(doPayFine);
       if (p.auditTries === 0) botSay(pid, 'audit', 0.4);
     }
+    if (p.money < 1_000_000 && canTakeKur(s, pid)) return act(doTakeKur);
     return act(doRoll);
   }
 
@@ -796,10 +900,16 @@ function botAct() {
       botSay(pid, 'buy');
       return act(doBuy);
     }
+    // Tambah modal lewat KUR bila pembelian ini strategis (melengkapi blok) atau belum punya pinjaman
+    const loans = (p.loans || []).length;
+    if (canTakeKur(s, pid) && (completes || loans === 0) && p.money + KUR_AMOUNT - t.price >= reserve) {
+      return act(doTakeKur);
+    }
     return act(doSkip);
   }
 
   if (s.phase === 'action') {
+    if (canRepayKur(s, pid) && p.money - kurPayoff(p) > 7_000_000) return act(doRepayKur);
     const mine = ownedIdx(s, pid);
     const toUnmortgage = mine.find((i) => s.props[i].mortgaged && p.money - unmortgageCost(i) > 6_000_000);
     if (toUnmortgage !== undefined) return act((x) => doUnmortgage(x, toUnmortgage));
@@ -1083,6 +1193,7 @@ function renderGame() {
   renderAssets(s);
   renderLog(s);
   if (App.modalTile !== null && !$('modal-tile').classList.contains('hidden')) renderTileModal();
+  if (App.finPid && !$('modal-fin').classList.contains('hidden')) renderFinModal();
   $('btn-finish').classList.toggle('hidden', !(amAdmin() && s.phase !== 'ended'));
   if (s.phase === 'ended' && App.winShownFor !== s.started) {
     App.winShownFor = s.started;
@@ -1142,7 +1253,9 @@ function renderPlayers(s) {
       p.freeCards ? `<span class="badge badge-host">🎫×${p.freeCards}</span>` : '',
     ].join(' ');
     const count = ownedIdx(s, id).length;
-    const extra = '';
+    const debt = kurDebt(p);
+    const extra = `<div class="pfin">${debt ? `<span class="badge badge-kur">🏛️ KUR ${shortMoney(debt)}</span>` : ''}`
+      + `<button class="pbtn" data-act="fin" data-pid="${esc(id)}">📊 Laporan Keuangan</button></div>`;
     return `<div class="pcard ${id === cid && s.phase !== 'ended' ? 'active' : ''} ${p.bankrupt ? 'bankrupt' : ''}" style="--c:${safeColor(p.color)}">
       <div class="ptoken">${p.token}</div>
       <div class="min-w-0 flex-1">
@@ -1204,14 +1317,84 @@ function renderControls() {
     hint = afford ? 'Investasi pada unit usaha ini?' : 'Dana koperasi tidak cukup untuk membeli.';
     html += `<div class="buy-box"><b>${t.icon} ${esc(t.name)}</b><br>Harga ${rupiah(t.price)} · Dana Anda ${rupiah(cp.money)}</div>`;
     html += `<button class="btn btn-green" data-act="buy" ${ready && afford ? '' : 'disabled'}>✅ Beli ${shortMoney(t.price)}</button>`;
+    if (!afford && canTakeKur(s, pid)) hint = 'Dana kurang — ajukan Pinjaman KUR untuk tambah modal, lalu beli.';
     html += `<button class="btn btn-ghost" data-act="skip" ${dis}>Lewati</button>`;
     html += `<button class="btn btn-ghost btn-sm" data-act="info" data-idx="${s.pending.tile}">ℹ️ Detail</button>`;
   } else if (s.phase === 'action') {
     hint = 'Bangun unit di blok lengkap Anda (klik petak), lalu akhiri giliran.';
     html += `<button class="btn btn-red" data-act="end" ${dis}>✔️ Akhiri Giliran</button>`;
   }
+  if (canTakeKur(s, pid)) {
+    html += `<button class="btn btn-gold btn-sm" data-act="kur" ${dis} title="Angsuran ${rupiah(KUR_POKOK + KUR_BUNGA)} × ${KUR_TENOR} tiap lewat MULAI (bunga ${KUR_RATE * 100}%)">🏛️ Pinjam KUR ${shortMoney(KUR_AMOUNT)}</button>`;
+  }
+  if (cp.loans?.length && (s.phase === 'roll' || s.phase === 'action')) {
+    html += `<button class="btn btn-ghost btn-sm" data-act="kurpay" ${ready && canRepayKur(s, pid) ? '' : 'disabled'}>✅ Lunasi KUR ${shortMoney(kurPayoff(cp))}</button>`;
+  }
   status.innerHTML = `🎯 Giliran Anda!<small>${hint}</small>`;
   box.innerHTML = html;
+}
+
+/* ---------- Laporan keuangan ---------- */
+const sumVals = (o) => Object.values(o || {}).reduce((a, b) => a + b, 0);
+
+function openFinModal(pid) {
+  if (!App.shown?.p[pid]) return;
+  App.finPid = pid;
+  renderFinModal();
+  $('modal-fin').classList.remove('hidden');
+}
+
+function renderFinModal() {
+  const s = App.shown;
+  const pid = App.finPid;
+  if (!s?.p[pid]) return;
+  const p = s.p[pid];
+  const f = finOf(clone(p));
+  const tin = sumVals(f.in);
+  const tout = sumVals(f.out);
+  const net = tin - tout;
+  const debt = kurDebt(p);
+  // Laba usaha: tanpa pencairan/pokok KUR dan tanpa jual-beli aset (bersifat modal)
+  const opIn = tin - (f.in.kur || 0) - (f.in.jual || 0) - (f.in.gadai || 0);
+  const opOut = tout - (f.out.kurPokok || 0) - (f.out.invest || 0) - (f.out.bangun || 0) - (f.out.tebus || 0);
+  const rows = (dir) => {
+    const entries = Object.entries(FIN_CATS[dir]).filter(([k]) => f[dir][k]);
+    if (!entries.length) return '<tr><td colspan="2" class="muted">Belum ada transaksi</td></tr>';
+    return entries.sort((a, b) => f[dir][b[0]] - f[dir][a[0]])
+      .map(([k, label]) => `<tr><td>${label}</td><td class="num ${dir === 'in' ? 'pos' : 'neg'}">${rupiah(f[dir][k])}</td></tr>`).join('');
+  };
+  const tabs = s.order.map((id) => `<button class="fin-tab ${id === pid ? 'on' : ''}" data-act="fin" data-pid="${esc(id)}" style="--c:${safeColor(s.p[id].color)}">${s.p[id].token} ${esc(s.p[id].name)}</button>`).join('');
+  const loans = (p.loans || []).map((l, i) => `<tr><td>Paket ${i + 1} · sisa ${l.left}/${l.tenor} angsuran</td>`
+    + `<td class="num">${rupiah(l.left * l.pokok)} <small class="muted">(+bunga ${rupiah(l.left * l.bunga)})</small></td></tr>`).join('');
+  const tx = [...f.tx].reverse().map((t) => {
+    const label = FIN_CATS[t.d][t.c] || t.c;
+    return `<li><span class="muted">#${t.n}</span> ${label}${t.k ? ` <small class="muted">· ${esc(t.k)}</small>` : ''}<b class="${t.d === 'in' ? 'pos' : 'neg'}">${t.d === 'in' ? '+' : '−'}${shortMoney(t.a)}</b></li>`;
+  }).join('') || '<li class="muted">Belum ada transaksi.</li>';
+
+  $('fin-modal-body').innerHTML = `
+    <h2 class="text-xl font-extrabold text-merah-800 pr-8">📊 Laporan Keuangan Koperasi</h2>
+    <div class="fin-tabs">${tabs}</div>
+    <div class="fin-cards">
+      <div><small>Modal awal</small><b>${rupiah(START_MONEY)}</b></div>
+      <div><small>Kas saat ini</small><b>${rupiah(p.money)}</b></div>
+      <div><small>Total pemasukan</small><b class="pos">${rupiah(tin)}</b></div>
+      <div><small>Total pengeluaran</small><b class="neg">${rupiah(tout)}</b></div>
+      <div><small>Arus kas bersih</small><b class="${net >= 0 ? 'pos' : 'neg'}">${net >= 0 ? '+' : '−'}${rupiah(Math.abs(net))}</b></div>
+      <div><small>Laba/rugi usaha</small><b class="${opIn - opOut >= 0 ? 'pos' : 'neg'}">${opIn - opOut >= 0 ? '+' : '−'}${rupiah(Math.abs(opIn - opOut))}</b></div>
+      <div><small>Total aset bersih</small><b>${rupiah(netWorth(s, pid))}</b></div>
+    </div>
+    <h3 class="fin-h">📈 Pemasukan</h3>
+    <table class="fin-table">${rows('in')}<tr class="tot"><td>Jumlah</td><td class="num pos">${rupiah(tin)}</td></tr></table>
+    <h3 class="fin-h">📉 Pengeluaran</h3>
+    <table class="fin-table">${rows('out')}<tr class="tot"><td>Jumlah</td><td class="num neg">${rupiah(tout)}</td></tr></table>
+    <h3 class="fin-h">🏛️ Pinjaman KUR</h3>
+    <table class="fin-table">${loans || '<tr><td colspan="2" class="muted">Tidak ada pinjaman berjalan.</td></tr>'}
+      ${debt ? `<tr class="tot"><td>Sisa pokok</td><td class="num neg">${rupiah(debt)}</td></tr>` : ''}</table>
+    <p class="fin-note">Plafon ${rupiah(KUR_AMOUNT)}/paket, maks. ${KUR_MAX} paket. Angsuran ${rupiah(KUR_POKOK + KUR_BUNGA)}
+      (pokok ${rupiah(KUR_POKOK)} + bunga ${rupiah(KUR_BUNGA)}) dipotong otomatis tiap lewat MULAI, ${KUR_TENOR}× angsuran.
+      Lunasi lebih cepat = bayar sisa pokok saja. Sisa pokok mengurangi total aset bersih.</p>
+    <h3 class="fin-h">🧾 Transaksi terakhir</h3>
+    <ol class="fin-tx">${tx}</ol>`;
 }
 
 function renderAssets(s) {
@@ -1219,11 +1402,17 @@ function renderAssets(s) {
   const me = s.p[App.me.id];
   if (!me) { box.innerHTML = '<p class="text-sm text-slate-500">Anda menonton permainan ini.</p>'; return; }
   const list = ownedIdx(s, App.me.id).sort((a, b) => a - b);
+  const f = finOf(clone(me));
+  const tin = sumVals(f.in);
+  const tout = sumVals(f.out);
+  const summary = `<button class="fin-mini" data-act="fin" data-pid="${esc(App.me.id)}">`
+    + `<span>📈 Masuk <b class="pos">${shortMoney(tin)}</b></span><span>📉 Keluar <b class="neg">${shortMoney(tout)}</b></span>`
+    + `${kurDebt(me) ? `<span>🏛️ Utang KUR <b class="neg">${shortMoney(kurDebt(me))}</b></span>` : ''}<span class="lnk">📊 Laporan ›</span></button>`;
   if (!list.length) {
-    box.innerHTML = '<p class="text-sm text-slate-500">Belum ada unit usaha. Beli aset saat singgah di petak kosong!</p>';
+    box.innerHTML = summary + '<p class="text-sm text-slate-500">Belum ada unit usaha. Beli aset saat singgah di petak kosong!</p>';
     return;
   }
-  box.innerHTML = list.map((i) => {
+  box.innerHTML = summary + list.map((i) => {
     const t = TILES[i];
     const pr = s.props[i];
     const color = t.type === 'property' ? GROUPS[t.group].color : t.type === 'distribution' ? '#f59e0b' : '#0ea5e9';
@@ -1471,7 +1660,7 @@ function exitToHome(message) {
   App.shown = null;
   sessionStorage.removeItem('kdmp_room');
   history.replaceState(null, '', location.pathname);
-  ['modal-win', 'modal-tile', 'modal-card', 'modal-setup'].forEach((id) => $(id).classList.add('hidden'));
+  ['modal-win', 'modal-tile', 'modal-card', 'modal-setup', 'modal-fin'].forEach((id) => $(id).classList.add('hidden'));
   showScreen('home');
   if (message) toast(message);
 }
@@ -1671,6 +1860,9 @@ const ACTIONS = {
   mortgage: (d) => humanAct((s) => doMortgage(s, Number(d.idx))),
   unmortgage: (d) => humanAct((s) => doUnmortgage(s, Number(d.idx))),
   info: (d) => openTileModal(Number(d.idx)),
+  fin: (d) => openFinModal(d.pid),
+  kur: () => humanAct(doTakeKur),
+  kurpay: () => humanAct(doRepayKur),
   showwin: () => App.shown && openWinModal(App.shown),
   kick: (d) => {
     if (!amAdmin() || App.meta?.status !== 'lobby') return;

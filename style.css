@@ -367,3 +367,29 @@
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+/* ---------- Laporan keuangan & KUR ---------- */
+.badge-kur { background: #fef3c7; color: #92400e; }
+.pfin { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 2px; }
+.pfin .pbtn { margin-top: 0; }
+.pos { color: #15803d; }
+.neg { color: #b91c1c; }
+.muted { color: #94a3b8; }
+.fin-mini { width: 100%; display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; padding: 8px 10px; margin-bottom: 6px; border-radius: 12px; background: #f8fafc; border: 1px solid #e2e8f0; font-size: 12.5px; font-weight: 600; color: #334155; text-align: left; }
+.fin-mini .lnk { margin-left: auto; color: #3730a3; font-weight: 800; }
+.fin-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+.fin-tab { font-size: 12.5px; font-weight: 800; padding: 5px 10px; border-radius: 99px; border: 2px solid #e2e8f0; background: #fff; color: #334155; }
+.fin-tab.on { border-color: var(--c); background: color-mix(in srgb, var(--c) 12%, #fff); }
+.fin-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+.fin-cards div { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 8px 10px; }
+.fin-cards small { display: block; font-size: 11.5px; color: #64748b; font-weight: 700; }
+.fin-cards b { font-size: 14.5px; font-weight: 800; }
+.fin-h { font-weight: 800; font-size: 14px; margin: 14px 0 6px; color: #0f172a; }
+.fin-table { width: 100%; font-size: 13px; border-collapse: collapse; }
+.fin-table td { padding: 5px 4px; border-bottom: 1px dashed #e2e8f0; }
+.fin-table td.num { text-align: right; font-weight: 700; white-space: nowrap; }
+.fin-table tr.tot td { font-weight: 800; border-bottom: none; border-top: 2px solid #cbd5e1; }
+.fin-note { font-size: 11.5px; color: #64748b; margin-top: 6px; }
+.fin-tx { font-size: 12.5px; max-height: 220px; overflow-y: auto; }
+.fin-tx li { display: flex; gap: 6px; align-items: baseline; padding: 4px 0; border-bottom: 1px dashed #eef2f7; }
+.fin-tx li b { margin-left: auto; white-space: nowrap; }
