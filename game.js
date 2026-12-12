@@ -14,14 +14,14 @@
 import {
   createBackend, parseConfigText, testConnection, saveRuntimeConfig, clearRuntimeConfig,
   getConfigSource, getActiveConfig, encodeConfig,
-} from './firebase-config.js';
+} from './firebase-config.js?v=20261212b';
 import {
   TILES, GROUPS, CARDS, DECK_INFO, DIST_RENT, INFRA_MULT,
   START_MONEY, GO_SALARY, AUDIT_INDEX, AUDIT_FINE, MAX_AUDIT_TRIES,
   MIN_PLAYERS, MAX_PLAYERS, UNMORTGAGE_RATE, UNIT_NAME, TOP_UNIT_NAME,
   PLAYER_COLORS, PLAYER_TOKENS, BOT_NAMES, BOT_LINES, REACTIONS,
-} from './kdmp-mbg-data.js';
-import { sfx } from './sound.js';
+} from './kdmp-mbg-data.js?v=20261212b';
+import { sfx } from './sound.js?v=20261212b';
 
 /* =====================================================================
  * UTILITAS
@@ -1681,7 +1681,7 @@ function setSetupStatus(text, kind) {
 function bindSetupWizard() {
   $('btn-open-setup').addEventListener('click', openSetup);
   $('btn-open-setup-2').addEventListener('click', openSetup);
-  $('btn-open-setup-3').addEventListener('click', openSetup);
+  $('btn-open-setup-3')?.addEventListener('click', openSetup);
   $('btn-copy-rules').addEventListener('click', () => copyText($('rules-text').textContent, 'Rules disalin, tempel di tab Rules lalu Publish'));
   $('btn-setup-clear').addEventListener('click', () => {
     if (!confirm('Putuskan Mode Online di browser ini?')) return;
@@ -1724,6 +1724,8 @@ const MODE_ICONS = {
 /** Tanda status koneksi di header: ikon bulat + label. */
 function setModeBadge(kind, label, info) {
   const b = $('mode-badge');
+  if (!b) return;
+  if (!b.querySelector('.mb-icon')) b.innerHTML = '<span class="mb-icon" aria-hidden="true"></span><span class="mb-label"></span>';
   b.classList.remove('online', 'local', 'warn');
   b.classList.add(kind);
   b.querySelector('.mb-icon').innerHTML = MODE_ICONS[kind];
@@ -1747,21 +1749,21 @@ async function init() {
     if (type === 'ok') setModeBadge('online', 'Online');
     else setModeBadge('warn', 'Putus', 'Koneksi internet terputus. Game mencoba menyambung ulang otomatis.');
   });
-  $('mode-badge').addEventListener('click', () => toast($('mode-badge').dataset.info || 'Memuat…'));
+  $('mode-badge')?.addEventListener('click', () => toast($('mode-badge').dataset.info || 'Memuat…'));
   if (App.backend.mode === 'online') {
     setModeBadge('online', 'Online', 'Mode Online (Firebase): main bareng antar-HP.');
-    $('online-notice').classList.remove('hidden');
-    $('online-project').textContent = getActiveConfig()?.projectId || '-';
+    $('online-notice')?.classList.remove('hidden');
+    if ($('online-project')) $('online-project').textContent = getActiveConfig()?.projectId || '-';
     if (getConfigSource() === 'file') {
       $('online-hint').textContent = 'Dikonfigurasi lewat file firebase-config.js.';
       $('btn-open-setup-2').classList.add('hidden');
     }
   } else if (App.backend.mode === 'relay') {
     setModeBadge('online', 'Online', 'Mode Online: main bareng antar-HP dari kota mana pun.');
-    $('relay-notice').classList.remove('hidden');
+    $('relay-notice')?.classList.remove('hidden');
   } else {
     setModeBadge('local', 'Lokal', 'Mode Lokal: hanya bisa main di HP ini (lawan Bot).');
-    $('local-notice').classList.remove('hidden');
+    $('local-notice')?.classList.remove('hidden');
   }
 
   $('player-name').value = localStorage.getItem('kdmp_name') || '';
